@@ -20,13 +20,13 @@
  */
 
 const QRCode = require('qrcode');
-const store  = require('./session.store');
+const store = require('./session.store');
 
 // ─── Config ───────────────────────────────────────────────────────────────────
 
-const QR_BASE_URL        = process.env.QR_BASE_URL || 'https://yourapp.com/pair';
-const LONG_POLL_TIMEOUT  = 20_000; // ms — max wait per long-poll request
-const POLL_INTERVAL      = 500;    // ms — check interval inside long-poll
+const QR_BASE_URL = process.env.QR_BASE_URL || 'https://yourapp.com/pair';
+const LONG_POLL_TIMEOUT = 20_000; // ms — max wait per long-poll request
+const POLL_INTERVAL = 500;    // ms — check interval inside long-poll
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -34,15 +34,15 @@ const POLL_INTERVAL      = 500;    // ms — check interval inside long-poll
  * Long-poll: wait until session.status !== 'pending', or timeout.
  * Uses getOrCreateSession so it never returns null.
  */
-function waitForPairing(sessionId, timeoutMs) {
+async function waitForPairing(sessionId, timeoutMs) {
   return new Promise((resolve) => {
     const deadline = Date.now() + timeoutMs;
 
-    const tick = () => {
-      const session = store.getOrCreateSession(sessionId);
+    const tick = async () => {
+      const session = await store.getOrCreateSession(sessionId);
 
       if (session.status !== 'pending') return resolve(session); // paired ✓
-      if (Date.now() >= deadline)       return resolve(session); // timeout (still pending)
+      if (Date.now() >= deadline) return resolve(session); // timeout (still pending)
 
       setTimeout(tick, POLL_INTERVAL);
     };
@@ -83,8 +83,8 @@ async function createQr(req, res) {
     // transparently if the server was restarted and lost it).
     // If TV has no stored sessionId, create a brand new session.
     const session = existingId
-      ? store.getOrCreateSession(existingId, meta) // reuse / restore
-      : store.createSession(null, meta);           // brand new
+      ? await store.getOrCreateSession(existingId, meta) // reuse / restore
+      : await store.createSession(null, meta);           // brand new
 
     const pairingUrl = `${QR_BASE_URL}?sessionId=${session.id}`;
 
@@ -92,16 +92,16 @@ async function createQr(req, res) {
     const qrDataUrl = await QRCode.toDataURL(session.id, {
       errorCorrectionLevel: 'H',
       margin: 2,
-      width:  300,
-      color:  { dark: '#000000', light: '#ffffff' },
+      width: 300,
+      color: { dark: '#000000', light: '#ffffff' },
     });
 
     return res.status(201).json({
-      success:    true,
-      sessionId:  session.id,   // ← TV stores this as 'roomId' in AsyncStorage
+      success: true,
+      sessionId: session.id,   // ← TV stores this as 'roomId' in AsyncStorage
       qrDataUrl,
       pairingUrl,
-      status:     session.status,
+      status: session.status,
     });
   } catch (err) {
     console.error('[createQr] error:', err);
@@ -139,27 +139,27 @@ async function pairQr(req, res) {
     }
 
     // getOrCreateSession: never returns null — recreates if missing
-    const session = store.getOrCreateSession(sessionId, meta);
+    const session = await store.getOrCreateSession(sessionId, meta);
 
     if (session.status !== 'pending') {
       // Already paired — idempotent success
       // Mobile may call this again if it lost its state; just confirm the session
       return res.status(200).json({
-        success:   true,
+        success: true,
         sessionId: session.id,
-        status:    session.status,
-        message:   'Session already paired. Connect WebSocket now.',
+        status: session.status,
+        message: 'Session already paired. Connect WebSocket now.',
       });
     }
 
     // Mark as paired — no token issued
-    const paired = store.pairSession(session.id);
+    const paired = await store.pairSession(session.id);
 
     return res.status(200).json({
-      success:   true,
+      success: true,
       sessionId: paired.id,   // ← mobile stores this as 'roomId' in AsyncStorage
-      status:    paired.status,
-      message:   'Pairing successful. Connect WebSocket now.',
+      status: paired.status,
+      message: 'Pairing successful. Connect WebSocket now.',
     });
   } catch (err) {
     console.error('[pairQr] error:', err);
@@ -196,10 +196,10 @@ async function pollSession(req, res) {
     const session = await waitForPairing(sessionId, LONG_POLL_TIMEOUT);
 
     return res.status(200).json({
-      success:   true,
+      success: true,
       sessionId: session.id,
-      status:    session.status,
-      pairedAt:  session.pairedAt,
+      status: session.status,
+      pairedAt: session.pairedAt,
     });
   } catch (err) {
     console.error('[pollSession] error:', err);
@@ -234,13 +234,13 @@ async function getSessionStatus(req, res) {
     }
 
     // getOrCreateSession: if session was wiped, recreate it so client can reconnect
-    const session = store.getOrCreateSession(sessionId);
+    const session = await store.getOrCreateSession(sessionId);
 
     return res.status(200).json({
-      success:   true,
+      success: true,
       sessionId: session.id,
-      status:    session.status,
-      pairedAt:  session.pairedAt,
+      status: session.status,
+      pairedAt: session.pairedAt,
     });
   } catch (err) {
     console.error('[getSessionStatus] error:', err);
@@ -265,7 +265,7 @@ async function deleteSessionHandler(req, res) {
       return res.status(400).json({ success: false, message: 'sessionId is required' });
     }
 
-    store.deleteSession(sessionId);
+    await store.deleteSession(sessionId);
 
     return res.status(200).json({
       success: true,

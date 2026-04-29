@@ -9,6 +9,7 @@
 const express = require('express');
 const router  = express.Router();
 const ctrl    = require('./qr-code.controller');
+const uctrl=require('./user.controller')
 
 // ─── QR / Pairing ────────────────────────────────────────────────────────────
 
@@ -29,6 +30,13 @@ router.get('/polling/:sessionId', ctrl.pollSession);
 router.get('/session/:sessionId', ctrl.getSessionStatus);
 
 router.delete('/logout/session/:sessionId', ctrl.deleteSessionHandler);
+
+router.get('/users',uctrl.getUsers)
+router.post('/users',uctrl.createUser)
+router.get('/users/:id',uctrl.getUserById)
+router.put('/users/:id',uctrl.updateUser)
+router.delete('/users/:id',uctrl.deleteUser)
+
 
 
 module.exports = router;

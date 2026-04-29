@@ -16,7 +16,7 @@ app.use(express.json());
 app.use('/api', apiRoutes);
 
 const httpServer = http.createServer(app);
-attachWS(httpServer);   // WebSocket lives at ws://host/ws
+attachWS(httpServer);
 
 httpServer.listen(PORT, () => {
   console.log(`Server listening on http://localhost:${PORT}`);

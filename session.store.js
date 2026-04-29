@@ -1,13 +1,14 @@
 /**
  * session.store.js
  *
- * Persistent session store — sessionId only, no pairToken.
+ * MongoDB-backed store for both Sessions and the Socket registry.
  *
- * ─── Design principles ────────────────────────────────────────────────────────
- *  • Sessions NEVER expire from inactivity alone — only explicit logout deletes them
- *  • Server restarts are transparent — sessions reload from disk automatically
- *  • Any client with a valid sessionId can always connect — no secondary auth
- *  • Both TV and mobile connect with just: ws://host/ws?role=tv&sessionId=<id>
+ * ─── Collections ──────────────────────────────────────────────────────────────
+ *
+ *  sessions   — long-lived, survive restarts, never expire unless logout
+ *  sockets    — short-lived metadata mirror of the runtime socket registry
+ *               (the live ws object lives in websocket.js's wsMap; this
+ *                collection holds the queryable metadata beside it)
  *
  * ─── Session shape ────────────────────────────────────────────────────────────
  * {
@@ -21,106 +22,247 @@
  *   meta:           object
  * }
  *
- * ─── Production note ─────────────────────────────────────────────────────────
- * This uses file-based persistence. For multi-instance deployments swap
- * _load/_save with Redis get/set — the API surface stays identical.
+ * ─── Socket record shape ─────────────────────────────────────────────────────
+ * {
+ *   socketId:    string   — e.g. 'tv-1', 'mobile-2'
+ *   sessionId:   string   — owning session
+ *   role:        'tv' | 'mobile'
+ *   connectedAt: number   (ms)
+ *   lastSeenAt:  number   (ms)
+ * }
+ *
+ * ─── Why keep sockets in DB? ─────────────────────────────────────────────────
+ *  • Full auditability — every connection/disconnection is recorded
+ *  • Works naturally with multi-instance deployments (each instance
+ *    only resolves its own live ws refs, but all metadata is visible)
+ *  • Admin endpoints can query "how many TV sockets are open right now"
+ *    without walking the in-process wsMap
+ *  • Stale records are wiped on every startup so they never accumulate
+ *
+ * ─── Design principles ────────────────────────────────────────────────────────
+ *  • Sessions NEVER expire — only explicit logout removes them
+ *  • Socket records are always wiped on restart (ws objects don't survive)
+ *  • In-memory cache (Map) in front of MongoDB for hot-path reads
+ *  • All public functions are async — callers must await them
  */
 
-const crypto = require('crypto');
-const fs     = require('fs');
-const path   = require('path');
+'use strict';
+
+const crypto   = require('crypto');
+const mongoose = require('mongoose');
 
 // ─── Config ───────────────────────────────────────────────────────────────────
 
-// Sessions are only cleaned up if they haven't been seen for 365 days
-// Effectively: sessions live until the user logs out
-const SESSION_TTL   = 365 * 24 * 60 * 60 * 1000;
+const SESSION_TTL_DAYS = 365; // GC only truly abandoned sessions
 
-// Debounce disk writes to avoid thrashing on rapid updates
-const SAVE_DEBOUNCE = 300; // ms
+const MONGODB_URI ='mongodb+srv://rahulbhuse2001:LxegVE7Qqy0AT7zD@moneymap.jccskg6.mongodb.net/HrDB?retryWrites=true&w=majority&appName=MoneyMap';
 
-// Persist next to this file
-const STORE_PATH = path.join(__dirname, '.sessions.json');
+// ─────────────────────────────────────────────────────────────────────────────
+// SCHEMA: sessions
+// ─────────────────────────────────────────────────────────────────────────────
 
-// ─── In-memory map ────────────────────────────────────────────────────────────
+const sessionSchema = new mongoose.Schema(
+  {
+    id: {
+      type:     String,
+      required: true,
+      unique:   true,
+      index:    true,
+    },
+    status: {
+      type:    String,
+      enum:    ['pending', 'paired', 'connected', 'disconnected'],
+      default: 'pending',
+    },
+    // Mirrors the socketId currently registered for each role.
+    // Reset to null on every server start — runtime-only reference.
+    tvSocketId:     { type: String, default: null },
+    mobileSocketId: { type: String, default: null },
 
-const sessions = new Map();
-let _saveTimer = null;
+    createdAt:  { type: Number, default: () => Date.now() },
+    pairedAt:   { type: Number, default: null },
+    lastSeenAt: { type: Number, default: () => Date.now() },
 
-// ─── Disk persistence ─────────────────────────────────────────────────────────
+    meta: { type: mongoose.Schema.Types.Mixed, default: {} },
 
-function _load() {
+    // TTL anchor — updated on every write so active sessions never expire
+    expireAt: { type: Date, default: null },
+  },
+  { versionKey: false, strict: true }
+);
+
+// MongoDB TTL index: auto-delete when expireAt is in the past
+sessionSchema.index({ expireAt: 1 }, { expireAfterSeconds: 0 });
+
+const SessionModel =
+  mongoose.models.Session || mongoose.model('Session', sessionSchema);
+
+// ─────────────────────────────────────────────────────────────────────────────
+// SCHEMA: sockets
+// ─────────────────────────────────────────────────────────────────────────────
+
+const socketSchema = new mongoose.Schema(
+  {
+    socketId: {
+      type:     String,
+      required: true,
+      unique:   true,
+      index:    true,
+    },
+    sessionId: {
+      type:     String,
+      required: true,
+      index:    true,  // fast lookup of all sockets for a session
+    },
+    role: {
+      type:     String,
+      enum:     ['tv', 'mobile'],
+      required: true,
+    },
+    connectedAt: { type: Number, default: () => Date.now() },
+    lastSeenAt:  { type: Number, default: () => Date.now() },
+  },
+  { versionKey: false, strict: true }
+);
+
+// Compound index — the most common query pattern
+socketSchema.index({ sessionId: 1, role: 1 });
+
+const SocketModel =
+  mongoose.models.Socket || mongoose.model('Socket', socketSchema);
+
+// ─────────────────────────────────────────────────────────────────────────────
+// In-memory caches
+// ─────────────────────────────────────────────────────────────────────────────
+
+const sessionCache = new Map(); // sessionId  → plain session object
+const socketCache  = new Map(); // socketId   → plain socket record
+
+function _sessionCacheSet(s) { sessionCache.set(s.id, s);           }
+function _socketCacheSet(r)  { socketCache.set(r.socketId, r);      }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// MongoDB connection
+// ─────────────────────────────────────────────────────────────────────────────
+
+let _connected = false;
+
+async function _connect() {
+  if (_connected) return;
   try {
-    if (!fs.existsSync(STORE_PATH)) {
-      console.log('[Store] No session file — starting fresh');
-      return;
-    }
-    const raw     = fs.readFileSync(STORE_PATH, 'utf8');
-    const entries = JSON.parse(raw);
-    const cutoff  = Date.now() - SESSION_TTL;
-    let loaded    = 0;
+    await mongoose.connect(MONGODB_URI, {
+      serverSelectionTimeoutMS: 10_000,
+      socketTimeoutMS:          0,       // no socket timeout — keep-alive forever
+      connectTimeoutMS:         10_000,
+      maxPoolSize:              10,
+      heartbeatFrequencyMS:     10_000,  // keep the connection alive across idle periods
+    });
+    _connected = true;
+    console.log('[Store] MongoDB connected:', MONGODB_URI);
 
-    for (const session of entries) {
-      if (session.lastSeenAt < cutoff) continue; // only skip truly ancient ones
-      // Always reset socket IDs on load — they are runtime-only references
-      session.tvSocketId     = null;
-      session.mobileSocketId = null;
-      session.status         = session.status === 'connected' ? 'disconnected' : session.status;
-      sessions.set(session.id, session);
-      loaded++;
-    }
+    // ── Startup cleanup ────────────────────────────────────────────────────
+    // 1. Wipe ALL socket records — live ws objects never survive a restart
+    const { deletedCount } = await SocketModel.deleteMany({});
+    console.log(`[Store] Cleared ${deletedCount} stale socket records on startup`);
 
-    console.log(`[Store] Loaded ${loaded} sessions from disk`);
+    // 2. Reset sessions that were left in 'connected' state
+    await SessionModel.updateMany(
+      {
+        $or: [
+          { status:         'connected'     },
+          { tvSocketId:     { $ne: null }   },
+          { mobileSocketId: { $ne: null }   },
+        ],
+      },
+      {
+        $set: {
+          status:         'disconnected',
+          tvSocketId:     null,
+          mobileSocketId: null,
+        },
+      }
+    );
+
+    // 3. Pre-warm session cache
+    const allSessions = await SessionModel.find({}).lean();
+    for (const doc of allSessions) {
+      delete doc._id;
+      delete doc.expireAt;
+      _sessionCacheSet(doc);
+    }
+    console.log(`[Store] Session cache warmed with ${allSessions.length} entries`);
+
   } catch (err) {
-    console.error('[Store] Failed to load sessions:', err.message);
+    console.error('[Store] MongoDB connection failed:', err.message);
+    setTimeout(_connect, 5_000); // retry — never crash on DB hiccup
   }
 }
 
-function _save() {
+mongoose.connection.on('disconnected', () => {
+  _connected = false;
+  console.warn('[Store] MongoDB disconnected — will retry');
+  setTimeout(_connect, 5_000);
+});
+
+mongoose.connection.on('error', (err) => {
+  console.error('[Store] MongoDB error:', err.message);
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Internal helpers
+// ─────────────────────────────────────────────────────────────────────────────
+
+async function _persistSession(session) {
+  const expireAt = new Date(
+    session.lastSeenAt + SESSION_TTL_DAYS * 24 * 60 * 60 * 1000
+  );
   try {
-    fs.writeFileSync(STORE_PATH, JSON.stringify([...sessions.values()], null, 2), 'utf8');
+    await SessionModel.findOneAndUpdate(
+      { id: session.id },
+      { ...session, expireAt },
+      { upsert: true, new: true, setDefaultsOnInsert: true }
+    );
   } catch (err) {
-    console.error('[Store] Failed to save sessions:', err.message);
+    console.error(`[Store] Failed to persist session ${session.id}:`, err.message);
   }
 }
 
-function _scheduleSave() {
-  if (_saveTimer) return;
-  _saveTimer = setTimeout(() => {
-    _saveTimer = null;
-    _save();
-  }, SAVE_DEBOUNCE);
-}
-
-function _touch(session) {
+function _touchSession(session) {
   session.lastSeenAt = Date.now();
-  sessions.set(session.id, session);
-  _scheduleSave();
+  _sessionCacheSet(session);
+  _persistSession(session); // async fire-and-forget
 }
 
-// ─── Public API ───────────────────────────────────────────────────────────────
+// ─────────────────────────────────────────────────────────────────────────────
+// PUBLIC API — Sessions
+// ─────────────────────────────────────────────────────────────────────────────
 
-/**
- * Generate a new unique session ID.
- * Called by the QR generation endpoint.
- */
+/** Generate a new unique session ID. */
 function generateSessionId() {
   return crypto.randomBytes(16).toString('hex');
 }
 
 /**
- * Create a new session with a given (or generated) ID.
- * If a session with this ID already exists, returns it as-is.
- * This makes it safe to call on every TV startup.
+ * Create a new session.
+ * Idempotent — if a session with this ID already exists, it is returned as-is.
+ * Safe to call on every TV startup.
  */
-function createSession(id = null, meta = {}) {
+async function createSession(id = null, meta = {}) {
   const sessionId = id || generateSessionId();
 
-  // Return existing session if it already exists — idempotent
-  if (sessions.has(sessionId)) {
-    const existing = sessions.get(sessionId);
-    _touch(existing);
+  if (sessionCache.has(sessionId)) {
+    const existing = sessionCache.get(sessionId);
+    _touchSession(existing);
     return existing;
+  }
+
+  const dbDoc = await SessionModel.findOne({ id: sessionId }).lean();
+  if (dbDoc) {
+    delete dbDoc._id;
+    delete dbDoc.expireAt;
+    _sessionCacheSet(dbDoc);
+    _touchSession(dbDoc);
+    return dbDoc;
   }
 
   const session = {
@@ -134,62 +276,71 @@ function createSession(id = null, meta = {}) {
     meta,
   };
 
-  sessions.set(sessionId, session);
-  _scheduleSave();
+  _sessionCacheSet(session);
+  await _persistSession(session);
   console.log(`[Store] Created session ${sessionId}`);
   return session;
 }
 
 /**
- * Get a session by ID.
- *
- * KEY BEHAVIOUR: never returns null for a known sessionId.
- * If the session was wiped (server restart lost the file somehow),
- * it is transparently recreated. Clients with a valid sessionId
- * will NEVER be told "session not found".
+ * Get or transparently recreate a session.
+ * Never returns null — clients with a valid sessionId are always admitted.
  */
-function getOrCreateSession(id, meta = {}) {
-  const session = sessions.get(id);
-  if (session) {
-    _touch(session);
+async function getOrCreateSession(id, meta = {}) {
+  if (sessionCache.has(id)) {
+    const session = sessionCache.get(id);
+    _touchSession(session);
     return session;
   }
 
-  // Session not in memory (server restart, file missing, etc.)
-  // Recreate it transparently — client keeps their sessionId
+  const doc = await SessionModel.findOne({ id }).lean();
+  if (doc) {
+    delete doc._id;
+    delete doc.expireAt;
+    doc.tvSocketId     = null;
+    doc.mobileSocketId = null;
+    if (doc.status === 'connected') doc.status = 'disconnected';
+    _sessionCacheSet(doc);
+    _touchSession(doc);
+    return doc;
+  }
+
   console.log(`[Store] Session ${id} not found — recreating (server restart?)`);
   return createSession(id, meta);
 }
 
 /**
- * Standard getSession — returns null if not found.
- * Use this when you explicitly want to know if a session existed.
+ * Standard getSession — returns null if the session does not exist.
  */
-function getSession(id) {
-  return sessions.get(id) || null;
+async function getSession(id) {
+  if (sessionCache.has(id)) return sessionCache.get(id);
+
+  const doc = await SessionModel.findOne({ id }).lean();
+  if (!doc) return null;
+
+  delete doc._id;
+  delete doc.expireAt;
+  _sessionCacheSet(doc);
+  return doc;
 }
 
-/**
- * Mark a session as paired (both TV and mobile have connected at least once).
- */
-function pairSession(id) {
-  const session = sessions.get(id);
+/** Mark a session as paired. */
+async function pairSession(id) {
+  const session = sessionCache.get(id) || (await getSession(id));
   if (!session) return null;
 
   if (session.status === 'pending') {
     session.status   = 'paired';
     session.pairedAt = Date.now();
-    _touch(session);
+    _touchSession(session);
     console.log(`[Store] Session ${id} paired`);
   }
   return session;
 }
 
-/**
- * Update which socket is currently connected for a role.
- */
-function updateSessionSocket(id, role, socketId) {
-  const session = sessions.get(id);
+/** Update which socketId is live for a given role. */
+async function updateSessionSocket(id, role, socketId) {
+  const session = sessionCache.get(id) || (await getSession(id));
   if (!session) return null;
 
   if (role === 'tv')     session.tvSocketId     = socketId;
@@ -197,91 +348,189 @@ function updateSessionSocket(id, role, socketId) {
 
   if (session.tvSocketId && session.mobileSocketId) {
     session.status = 'connected';
-    if (!session.pairedAt) {
-      session.pairedAt = Date.now(); // 👈 always set once
-    }
+    if (!session.pairedAt) session.pairedAt = Date.now();
   }
 
-  _touch(session);
+  _touchSession(session);
   return session;
 }
 
-/**
- * Clear a socket reference when a client disconnects.
- * The session stays alive — client will reconnect.
- */
-function clearSessionSocket(id, role) {
-  const session = sessions.get(id);
+/** Clear a socket reference on disconnect. Session itself stays alive. */
+async function clearSessionSocket(id, role) {
+  const session = sessionCache.get(id) || (await getSession(id));
   if (!session) return;
 
   if (role === 'tv')     session.tvSocketId     = null;
   if (role === 'mobile') session.mobileSocketId = null;
 
-  // Only mark disconnected if both sockets are gone
   if (!session.tvSocketId && !session.mobileSocketId) {
     session.status = 'disconnected';
   }
 
-  session.lastSeenAt = Date.now();
-  sessions.set(id, session);
-  _scheduleSave();
+  _touchSession(session);
+}
+
+/** Permanently delete a session and all its socket records (explicit logout only). */
+async function deleteSession(id) {
+  sessionCache.delete(id);
+
+  // Evict any cached socket entries that belonged to this session
+  for (const [socketId, rec] of socketCache.entries()) {
+    if (rec.sessionId === id) socketCache.delete(socketId);
+  }
+
+  await Promise.all([
+    SessionModel.deleteOne({ id }),
+    SocketModel.deleteMany({ sessionId: id }),
+  ]);
+
+  console.log(`[Store] Session ${id} deleted (logout)`);
+}
+
+/** List all sessions — admin/debug. */
+async function listSessions() {
+  const docs = await SessionModel.find({}).lean();
+  return docs.map((d) => { delete d._id; delete d.expireAt; return d; });
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// PUBLIC API — Socket registry
+//
+// NOTE: The live ws object is NEVER stored here.
+//       websocket.js keeps a wsMap (socketId → ws) for that.
+//       This layer stores only the metadata that can be serialised & queried.
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Register a new socket connection in the DB.
+ * Called by websocket.js immediately after a ws connection is accepted.
+ *
+ * @param {string} socketId  — unique socket identifier  (e.g. 'tv-3')
+ * @param {string} sessionId — owning session ID
+ * @param {string} role      — 'tv' | 'mobile'
+ * @returns {object}         — the plain socket record
+ */
+async function registerSocket(socketId, sessionId, role) {
+  const rec = {
+    socketId,
+    sessionId,
+    role,
+    connectedAt: Date.now(),
+    lastSeenAt:  Date.now(),
+  };
+
+  _socketCacheSet(rec);
+
+  try {
+    await SocketModel.findOneAndUpdate(
+      { socketId },
+      rec,
+      { upsert: true, new: true, setDefaultsOnInsert: true }
+    );
+  } catch (err) {
+    console.error(`[Store] Failed to register socket ${socketId}:`, err.message);
+  }
+
+  console.log(`[Store] Socket registered: ${socketId} (${role}) → session ${sessionId}`);
+  return rec;
 }
 
 /**
- * Permanently delete a session.
- * Only call this on explicit user logout.
+ * Remove a socket record on disconnect.
+ * @param {string} socketId
  */
-function deleteSession(id) {
-  if (sessions.delete(id)) {
-    _scheduleSave();
-    console.log(`[Store] Session ${id} deleted (logout)`);
+async function unregisterSocket(socketId) {
+  socketCache.delete(socketId);
+  try {
+    await SocketModel.deleteOne({ socketId });
+  } catch (err) {
+    console.error(`[Store] Failed to unregister socket ${socketId}:`, err.message);
   }
 }
 
 /**
- * List all sessions (for admin/debug).
+ * Touch a socket's lastSeenAt (e.g. on application ping / heartbeat pong).
+ * Fire-and-forget — safe to call on every heartbeat.
+ * @param {string} socketId
  */
-function listSessions() {
-  return [...sessions.values()];
+function touchSocket(socketId) {
+  const rec = socketCache.get(socketId);
+  if (!rec) return;
+  rec.lastSeenAt = Date.now();
+  // Async fire-and-forget
+  SocketModel.updateOne({ socketId }, { $set: { lastSeenAt: rec.lastSeenAt } })
+    .catch((err) => console.error(`[Store] touchSocket failed for ${socketId}:`, err.message));
 }
 
-// ─── Cleanup truly ancient sessions (365+ days inactive) ─────────────────────
-
-setInterval(() => {
-  const cutoff  = Date.now() - SESSION_TTL;
-  let   removed = 0;
-  for (const [id, session] of sessions.entries()) {
-    if (session.lastSeenAt < cutoff) {
-      sessions.delete(id);
-      removed++;
+/**
+ * Return all socket records for a session, optionally filtered by role.
+ * Returns only metadata — websocket.js overlays the live ws object via wsMap.
+ *
+ * @param {string}      sessionId
+ * @param {string|null} role       — 'tv' | 'mobile' | null (both roles)
+ * @returns {Promise<Array<{ socketId, sessionId, role, connectedAt, lastSeenAt }>>}
+ */
+async function getSocketsBySession(sessionId, role = null) {
+  // Fast path: scan in-memory socket cache
+  const fromCache = [];
+  for (const rec of socketCache.values()) {
+    if (rec.sessionId === sessionId && (role === null || rec.role === role)) {
+      fromCache.push(rec);
     }
   }
-  if (removed > 0) {
-    console.log(`[Store] Cleaned up ${removed} ancient sessions`);
-    _scheduleSave();
-  }
-}, 24 * 60 * 60 * 1000); // run once per day
+  if (fromCache.length > 0) return fromCache;
 
-// ─── Startup load ─────────────────────────────────────────────────────────────
+  // Cold path: query DB (e.g. after a hot reload that cleared the JS cache)
+  const query = { sessionId };
+  if (role) query.role = role;
 
-_load();
-
-// ─── Graceful shutdown ────────────────────────────────────────────────────────
-
-function _flush() {
-  if (_saveTimer) {
-    clearTimeout(_saveTimer);
-    _save();
-  }
+  const docs = await SocketModel.find(query).lean();
+  return docs.map((d) => {
+    delete d._id;
+    _socketCacheSet(d);
+    return d;
+  });
 }
 
-process.on('SIGTERM', _flush);
-process.on('SIGINT',  _flush);
-process.on('exit',    _flush);
+/**
+ * Wipe all socket records.
+ * Called once on startup — stale records from a previous run can never map
+ * to live ws objects so they must be purged before any connections open.
+ */
+async function clearAllSockets() {
+  socketCache.clear();
+  await SocketModel.deleteMany({});
+  console.log('[Store] All socket records cleared (startup)');
+}
 
-// ─── Exports ──────────────────────────────────────────────────────────────────
+/** List all open socket records — admin/debug. */
+async function listSockets() {
+  const docs = await SocketModel.find({}).lean();
+  return docs.map((d) => { delete d._id; return d; });
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Startup & graceful shutdown
+// ─────────────────────────────────────────────────────────────────────────────
+
+_connect();
+
+async function _shutdown() {
+  try {
+    await mongoose.connection.close();
+    console.log('[Store] MongoDB connection closed cleanly');
+  } catch (_) { /* ignore */ }
+}
+
+process.on('SIGTERM', _shutdown);
+process.on('SIGINT',  _shutdown);
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Exports
+// ─────────────────────────────────────────────────────────────────────────────
 
 module.exports = {
+  // ── Sessions ──────────────────────────────────────────────────────────────
   generateSessionId,
   createSession,
   getSession,
@@ -291,4 +540,12 @@ module.exports = {
   clearSessionSocket,
   deleteSession,
   listSessions,
+
+  // ── Sockets ───────────────────────────────────────────────────────────────
+  registerSocket,
+  unregisterSocket,
+  touchSocket,
+  getSocketsBySession,
+  clearAllSockets,
+  listSockets,
 };
