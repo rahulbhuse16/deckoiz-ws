@@ -8,12 +8,16 @@ const http          = require('http');
 const express       = require('express');
 const apiRoutes     = require('./api.routes');
 const attachWS      = require('./websocket');
+const cors=require('cors')
 
 const app  = express();
 const PORT = process.env.PORT || 3000;
 
 app.use(express.json());
 app.use('/api', apiRoutes);
+app.use(cors({
+  origin:"*"
+}))
 
 const httpServer = http.createServer(app);
 attachWS(httpServer);
