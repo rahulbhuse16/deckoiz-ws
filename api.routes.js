@@ -3,7 +3,8 @@
  *
  * Mount with:
  *   const apiRoutes = require('./api.routes');
- *   app.use('/api', apiRoutes);
+ *   app.use('/api', apiRoutes); comment addition
+ 
  */
 
 const express = require('express');
